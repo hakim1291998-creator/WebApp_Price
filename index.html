@@ -1882,7 +1882,8 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       { customer_code: "9155", customer_name: "مارکێت سۆلاف کاک محمد احمد سعید", invoice_no: "89601", location: "هەولێر", product_code: "1285", product_name: "پەنیری 100گرام40عدد/کیبی", invoice_date: "2026-09-23", carton_price: 34000, qty_carton: 0.25, qty_piece: 10 }
     ];
 
-    const SALES_SELECT = '*, customers(customer_name), products(product_name)';
+    // ئەگەر خشتەکان customer_id یان هەبێت (دوای کارپێکردنی Merge.py نوێ)، source_systemیش دەهێنرێت
+    let SALES_SELECT = '*, customers(customer_name), products(product_name)';
     const ANN_SELECT = '*, price_announcement_tiers(id, tier_label, price, is_special, sort_order)';
 
     function formatAnnTimestamp(raw) {
@@ -1946,11 +1947,20 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       const rawPrice = Number(row.carton_price ?? row['نرخی فرۆشی یەک کارتۆن'] ?? 0);
       const cCode = String(row.customer_code ?? row['کۆدی کریار'] ?? '').trim().replace(/\.0$/, '');
       const pCode = String(row.product_code ?? row['کۆدی بەرهەم'] ?? '').trim().replace(/\.0$/, '');
-      const joinedCust = Array.isArray(row.customers) ? row.customers[0]?.customer_name : row.customers?.customer_name;
+      const joinedCustObj = Array.isArray(row.customers) ? row.customers[0] : row.customers;
+      const joinedCust = joinedCustObj?.customer_name;
+      const custId = (row.customer_id !== undefined && row.customer_id !== null) ? String(row.customer_id) : '';
+      const custSystem = String(joinedCustObj?.source_system || '');
+      if (custId && joinedCust) {
+        registerCustomer({ customer_id: custId, customer_code: cCode, customer_name: joinedCust, source_system: custSystem });
+      }
+      const byId = custId ? state.customersById.get(custId) : null;
       const joinedProd = Array.isArray(row.products) ? row.products[0]?.product_name : row.products?.product_name;
       return {
+        customer_id: custId,
+        customer_system: custSystem || byId?.system || '',
         customer_code: cCode,
-        customer_name: String(joinedCust ?? row.customer_name ?? row['ناوی کریار'] ?? state.customersDirectory.get(cCode) ?? '').trim(),
+        customer_name: String(joinedCust ?? byId?.name ?? row.customer_name ?? row['ناوی کریار'] ?? state.customersDirectory.get(cCode) ?? '').trim(),
         invoice_no: String(row.invoice_no ?? row['ژمارەی پسوڵە'] ?? '').replace(/\.0$/, ''),
         invoice_date: cleanDate,
         product_code: pCode,
@@ -2023,7 +2033,11 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       schemaLang: 'en',
       lastFormattedSummary: '',
       catalogCache: [...masterCatalog],
-      customersDirectory: new Map(),
+      customersDirectory: new Map(),   // کۆد ← ناو (تەنها بۆ پیشاندان)
+      customersById: new Map(),        // customer_id ← { id, code, name, system }
+      hasCustomerId: false,
+      customerOptions: {},
+      lastPriceCustomer: null,
       productsDirectory: new Map(),
       auditMode: 'invoices',
       auditAllInvoices: [],
@@ -2061,6 +2075,140 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       return state.schemaLang === 'ku' ? kuMap[enName] : enName;
     }
 
+
+    // =========================================================
+    // CUSTOMER IDENTITY (customer_id)
+    // یەک کۆد دەتوانێت هی دوو کڕیار بێت (سیستەمی سەرەکی و ڕانیە)،
+    // بۆیە کڕیار بە customer_id دەناسرێتەوە نەک بە کۆد.
+    // =========================================================
+    // ئەم تاگانە لە Merge.py دێن (CUSTOMER_CODE_SOURCES)
+    const SYSTEM_LABELS = { acc2025: 'هەژماری ٢٠٢٥', acc2026: 'هەژماری ٢٠٢٦', ranya: 'ڕانیە', unmatched: 'نەناسراو', main: 'سەرەکی' };
+    const SYSTEM_RANK = { acc2025: 0, acc2026: 1, main: 1, ranya: 2, unmatched: 3 };
+    function systemRank(sys) { return SYSTEM_RANK[sys] ?? 9; }
+
+    function escapeHtml(val) {
+      return String(val ?? '').replace(/[&<>"'\\]/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '\\': '&#92;'
+      }[ch]));
+    }
+
+    function registerCustomer(r) {
+      const code = normalizeCode(r.customer_code);
+      const name = String(r.customer_name ?? '').trim();
+      if (!code || !name) return null;
+      const hasId = r.customer_id !== undefined && r.customer_id !== null && r.customer_id !== '';
+      const id = hasId ? String(r.customer_id) : `code:${code}`;
+      const system = String(r.source_system || '').trim();
+      const entry = { id, code, name, system };
+      state.customersById.set(id, entry);
+      // کۆد ← ناو (تەنها بۆ پیشاندانی کۆن): کڕیاری یەکەمی ئەو کۆدە
+      const prevWithCode = customersWithCode(code).filter(e => e.id !== id);
+      if (!state.customersDirectory.has(code) || prevWithCode.every(e => systemRank(e.system) >= systemRank(system))) {
+        state.customersDirectory.set(code, name);
+      }
+      return entry;
+    }
+
+    function customersWithCode(code) {
+      const c = normalizeCode(code);
+      return Array.from(state.customersById.values()).filter(e => e.code === c);
+    }
+
+    function customerSystemLabel(entry) {
+      if (!entry || !entry.system) return '';
+      return SYSTEM_LABELS[entry.system] || entry.system;
+    }
+
+    function customerNameFor(code, system) {
+      const list = customersWithCode(code);
+      const sorted = [...list].sort((a, b) => systemRank(a.system) - systemRank(b.system));
+      const hit = (system && list.find(e => e.system === system)) || sorted[0];
+      return hit ? hit.name : (state.customersDirectory.get(normalizeCode(code)) || '');
+    }
+
+    function customerKeyOfRow(r) {
+      return r.customer_id ? `id:${r.customer_id}` : `code:${r.customer_code}`;
+    }
+
+    // فلتەری کڕیار بۆ پرسیارەکانی sales_data
+    function applyCustomerFilter(query, cust) {
+      if (state.hasCustomerId && cust.id && !String(cust.id).startsWith('code:')) {
+        query = query.eq('customer_id', Number(cust.id));
+      }
+      return query.eq(col('customer_code'), cust.code);
+    }
+
+    function customerSelectCols() {
+      const base = `${col('customer_code')}, ${col('customer_name')}`;
+      return state.hasCustomerId ? `customer_id, ${base}, source_system` : base;
+    }
+
+    function registerCustomerRows(rows) {
+      (rows || []).forEach(r => registerCustomer({
+        customer_id: r.customer_id,
+        customer_code: r[col('customer_code')],
+        customer_name: r[col('customer_name')],
+        source_system: r.source_system
+      }));
+    }
+
+    // دۆزینەوەی یەک کڕیار لە خانەی گەڕان
+    // ئەنجام: { status: 'ok', cust } | { status: 'ambiguous', list } | { status: 'none' }
+    async function resolveCustomerFromInput(inputEl) {
+      const raw = normalizeCode(inputEl.value);
+      const rid = inputEl.dataset.resolvedId || '';
+      if (!raw) return { status: 'none' };
+
+      if (rid) {
+        const picked = state.customersById.get(rid);
+        if (picked && (raw === picked.code || raw === picked.name || raw.includes(picked.name))) {
+          return { status: 'ok', cust: picked };
+        }
+      }
+
+      if (/^\d+$/.test(raw)) {
+        if (state.supabaseClient) {
+          const { data } = await state.supabaseClient
+            .from('customers')
+            .select(customerSelectCols())
+            .eq(col('customer_code'), raw)
+            .limit(10);
+          registerCustomerRows(data);
+        }
+        const list = customersWithCode(raw);
+        if (list.length === 1) return { status: 'ok', cust: list[0] };
+        if (list.length > 1) return { status: 'ambiguous', list };
+        return { status: 'ok', cust: { id: '', code: raw, name: '', system: '' } };
+      }
+
+      if (state.supabaseClient) {
+        const { data } = await state.supabaseClient
+          .from('customers')
+          .select(customerSelectCols())
+          .ilike(col('customer_name'), `%${raw}%`)
+          .limit(20);
+        registerCustomerRows(data);
+      }
+      const qLower = raw.toLowerCase();
+      const candidates = Array.from(state.customersById.values()).filter(e => e.name.toLowerCase().includes(qLower));
+      const exact = candidates.filter(e => e.name.toLowerCase() === qLower);
+      if (exact.length === 1) return { status: 'ok', cust: exact[0] };
+      if (candidates.length === 1) return { status: 'ok', cust: candidates[0] };
+      if (candidates.length > 1) return { status: 'ambiguous', list: filterCustomerEntries(raw) };
+      return { status: 'none' };
+    }
+
+    function setResolvedCustomer(inputEl, entry) {
+      if (!inputEl) return;
+      if (entry && entry.id) {
+        inputEl.dataset.resolvedId = entry.id;
+        inputEl.dataset.resolvedCode = entry.code;
+      } else {
+        delete inputEl.dataset.resolvedId;
+        delete inputEl.dataset.resolvedCode;
+      }
+    }
+
     function canManageAnnouncements() {
       if (!state.currentUser || !state.currentUser.permissions) return false;
       return state.currentUser.permissions.includes('manage_announcements') ||
@@ -2092,6 +2240,10 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
             const { data: sampleRows, error: sampleErr } = await state.supabaseClient.from('sales_data').select('*').limit(1);
             if (!sampleErr && sampleRows && sampleRows.length > 0) {
               state.schemaLang = ('customer_code' in sampleRows[0]) ? 'en' : 'ku';
+              state.hasCustomerId = ('customer_id' in sampleRows[0]);
+              if (state.hasCustomerId) {
+                SALES_SELECT = '*, customers(customer_name, source_system), products(product_name)';
+              }
             }
             state.schemaReady = true;
 
@@ -2145,7 +2297,8 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
     async function preloadAutocompleteDirectories() {
       salesDataset.forEach(r => {
-        if (r.customer_code && r.customer_name) state.customersDirectory.set(normalizeCode(r.customer_code), r.customer_name);
+        // داتای نموونە تەنها کاتێک بەکاردێت کە Supabase نەبەسترابێت
+        if (!state.supabaseClient && r.customer_code && r.customer_name) registerCustomer(r);
         if (r.product_code && r.product_name) state.productsDirectory.set(normalizeCode(r.product_code), r.product_name);
       });
       masterCatalog.forEach(p => {
@@ -2158,14 +2311,11 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         while (cFrom < 20000) {
           const { data: cData, error: cErr } = await state.supabaseClient
             .from('customers')
-            .select('customer_code, customer_name')
+            .select(customerSelectCols())
+            .order(state.hasCustomerId ? 'customer_id' : col('customer_code'), { ascending: true })
             .range(cFrom, cFrom + 999);
           if (cErr || !cData || cData.length === 0) break;
-          cData.forEach(r => {
-            const c = normalizeCode(r.customer_code);
-            const n = String(r.customer_name ?? '').trim();
-            if (c && n) state.customersDirectory.set(c, n);
-          });
+          registerCustomerRows(cData);
           if (cData.length < 1000) break;
           cFrom += 1000;
         }
@@ -2310,6 +2460,33 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       return finalResults;
     }
 
+    // گەڕان لە ناو کڕیارەکان؛ هەر customer_id یەک ڕیز، بۆیە 9305ی دووبارە هەردووکیان دەردەکەون
+    function filterCustomerEntries(rawVal) {
+      const q = normalizeCode(rawVal);
+      if (!q) return [];
+      const qLower = q.toLowerCase();
+      const exact = [], starts = [], includes = [];
+      state.customersById.forEach(e => {
+        const nLower = e.name.toLowerCase();
+        if (e.code === q || nLower === qLower) exact.push(e);
+        else if (e.code.startsWith(q) || nLower.startsWith(qLower)) starts.push(e);
+        else if (e.code.includes(q) || nLower.includes(qLower)) includes.push(e);
+      });
+      const bySystem = e => systemRank(e.system);
+      exact.sort((a, b) => (a.code === q ? 0 : 1) - (b.code === q ? 0 : 1) || bySystem(a) - bySystem(b));
+      starts.sort((a, b) => {
+        const aCode = a.code.startsWith(q), bCode = b.code.startsWith(q);
+        if (aCode !== bCode) return aCode ? -1 : 1;
+        if (a.code.length !== b.code.length) return a.code.length - b.code.length;
+        return a.code.localeCompare(b.code, undefined, { numeric: true }) || bySystem(a) - bySystem(b);
+      });
+      includes.sort((a, b) => {
+        if (a.code.length !== b.code.length) return a.code.length - b.code.length;
+        return a.code.localeCompare(b.code, undefined, { numeric: true }) || bySystem(a) - bySystem(b);
+      });
+      return [...exact, ...starts, ...includes].slice(0, 15);
+    }
+
     function renderCustomerDropdown(list, boxId, contextType) {
       const box = document.getElementById(boxId);
       if (!box) return;
@@ -2320,13 +2497,20 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         return;
       }
 
-      box.innerHTML = list.map(([code, name]) => {
-        const safeName = String(name).replace(/'/g, "\\'");
+      state.customerOptions[boxId] = list;
+      box.innerHTML = list.map((e, idx) => {
+        const dup = customersWithCode(e.code).length > 1;
+        const sysBadge = dup && e.system
+          ? `<span class="font-bold px-1.5 py-0.5 rounded bg-alert-infoBg text-primary text-[10px] shrink-0 mr-1">${escapeHtml(customerSystemLabel(e))}</span>`
+          : '';
         return `
-          <div onclick="selectCustomerOption('${code}', '${safeName}', '${boxId}', '${contextType}')" 
+          <div onclick="selectCustomerOption('${boxId}', ${idx}, '${contextType}')" 
             class="px-3.5 py-2.5 border-b border-border/60 hover:bg-primary hover:text-white cursor-pointer transition flex items-center justify-between text-xs">
-            <span class="font-extrabold truncate">${name}</span>
-            <span class="font-mono font-bold px-2 py-0.5 rounded bg-ink-100 text-ink-900 shrink-0 mr-2">کۆد: ${code}</span>
+            <span class="font-extrabold truncate">${escapeHtml(e.name)}</span>
+            <span class="flex items-center shrink-0">
+              ${sysBadge}
+              <span class="font-mono font-bold px-2 py-0.5 rounded bg-ink-100 text-ink-900 shrink-0 mr-2">کۆد: ${escapeHtml(e.code)}</span>
+            </span>
           </div>
         `;
       }).join('');
@@ -2345,11 +2529,11 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       }
 
       // ١. پشکنینی خێرا لە میمۆری ناوخۆیی
-      const localMatches = filterAndSortDirectory(state.customersDirectory, q);
+      const localMatches = filterCustomerEntries(q);
       renderCustomerDropdown(localMatches, boxId, contextType);
 
-      // ٢. پشکنین؛ ئایا کۆدی تەواو هاوتا (وەک "1") لە میمۆریدا هەیە؟
-      const hasExactMatch = state.customersDirectory.has(q);
+      // ٢. ئایا کۆدی تەواو هاوتا لە میمۆریدا هەیە؟
+      const hasExactMatch = customersWithCode(q).length > 0;
 
       // ئەگەر کۆدی تەواو هاوتا نەبوو یان ئەنجامەکان کەم بوون، ڕاستەوخۆ لە Supabase بیهێنە
       if (state.supabaseClient && (!hasExactMatch || localMatches.length < 15)) {
@@ -2358,57 +2542,36 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
             await ensureDbReady();
             const cCodeCol = col('customer_code');
             const cNameCol = col('customer_name');
+            const selectCols = customerSelectCols();
 
             if (/^\d+$/.test(q)) {
-              // یەکەم: بەدوای کۆدی تەواو هاوتادا بگەڕێ (بۆ نموونە ڕێک ژمارە 1 بۆ کۆگای یوسف)
+              // یەکەم: کۆدی تەواو هاوتا (هەموو ئەو کڕیارانەی ئەم کۆدەیان هەیە)
               const { data: exactData } = await state.supabaseClient
                 .from('customers')
-                .select(`${cCodeCol}, ${cNameCol}`)
+                .select(selectCols)
                 .eq(cCodeCol, q)
-                .limit(5);
+                .limit(10);
+              registerCustomerRows(exactData);
 
-              if (exactData && exactData.length > 0) {
-                exactData.forEach(r => {
-                  const c = normalizeCode(r[cCodeCol]);
-                  const n = String(r[cNameCol] ?? '').trim();
-                  if (c && n) state.customersDirectory.set(c, n);
-                });
-              }
-
-              // دووەم: گەڕان بەدوای کۆدە نزیکەکان ئەگەر ستوونەکە Text بوو
+              // دووەم: کۆدە نزیکەکان
               const { data: likeData } = await state.supabaseClient
                 .from('customers')
-                .select(`${cCodeCol}, ${cNameCol}`)
+                .select(selectCols)
                 .ilike(cCodeCol, `${q}%`)
                 .limit(50);
-
-              if (likeData && likeData.length > 0) {
-                likeData.forEach(r => {
-                  const c = normalizeCode(r[cCodeCol]);
-                  const n = String(r[cNameCol] ?? '').trim();
-                  if (c && n) state.customersDirectory.set(c, n);
-                });
-              }
+              registerCustomerRows(likeData);
             } else {
-              // ئەگەر بە ناو گەڕا
+              // گەڕان بە ناو
               const { data: nameData } = await state.supabaseClient
                 .from('customers')
-                .select(`${cCodeCol}, ${cNameCol}`)
+                .select(selectCols)
                 .ilike(cNameCol, `%${q}%`)
                 .limit(60);
-
-              if (nameData && nameData.length > 0) {
-                nameData.forEach(r => {
-                  const c = normalizeCode(r[cCodeCol]);
-                  const n = String(r[cNameCol] ?? '').trim();
-                  if (c && n) state.customersDirectory.set(c, n);
-                });
-              }
+              registerCustomerRows(nameData);
             }
 
-            // نوێکردنەوەی لیستەکە؛ کۆدی "1" ڕاستەوخۆ دێتە ڕیزی یەکەم
-            const updated = filterAndSortDirectory(state.customersDirectory, q);
-            renderCustomerDropdown(updated, boxId, contextType);
+            // نوێکردنەوەی لیستەکە؛ هەموو کڕیارانی هەمان کۆد ڕیز دەبن
+            renderCustomerDropdown(filterCustomerEntries(q), boxId, contextType);
           } catch (err) {
             console.error('Remote customer lookup error:', err);
           }
@@ -2416,36 +2579,29 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       }
     }
 
-    function selectCustomerOption(code, exactName, boxId, contextType) {
+    function selectCustomerOption(boxId, idx, contextType) {
       const box = document.getElementById(boxId);
       if (box) box.classList.add('hidden');
+      const entry = (state.customerOptions[boxId] || [])[idx];
+      if (!entry) return;
 
-      if (contextType === 'pricing') {
-        const inp = document.getElementById('searchCustCode');
-        if (inp) {
-          inp.value = code;
-          inp.dataset.resolvedCode = code;
-        }
-        const hint = document.getElementById('selectedPriceCustomerHint');
-        if (hint) hint.textContent = `✓ هەڵبژێردرا: [${code}] ${exactName}`;
-      } else if (contextType === 'market') {
-        const inp = document.getElementById('marketSearchInput');
-        if (inp) {
-          inp.value = code;
-          inp.dataset.resolvedCode = code;
-        }
-        const hint = document.getElementById('selectedMarketCustomerHint');
-        if (hint) hint.textContent = `✓ هەڵبژێردرا: [${code}] ${exactName}`;
-        if (typeof renderMarketPortfolio === 'function') renderMarketPortfolio();
-      } else if (contextType === 'service') {
-        const inp = document.getElementById('serviceCustInput');
-        if (inp) {
-          inp.value = code;
-          inp.dataset.resolvedCode = code;
-        }
-        const hint = document.getElementById('serviceCustHint');
-        if (hint) hint.textContent = `✓ هەڵبژێردرا: [${code}] ${exactName}`;
+      const sys = customersWithCode(entry.code).length > 1 && entry.system ? ` (${customerSystemLabel(entry)})` : '';
+      const hintText = `✓ هەڵبژێردرا: [${entry.code}] ${entry.name}${sys}`;
+      const targets = {
+        pricing: ['searchCustCode', 'selectedPriceCustomerHint'],
+        market: ['marketSearchInput', 'selectedMarketCustomerHint'],
+        service: ['serviceCustInput', 'serviceCustHint']
+      };
+      const t = targets[contextType];
+      if (!t) return;
+      const inp = document.getElementById(t[0]);
+      if (inp) {
+        inp.value = entry.code;
+        setResolvedCustomer(inp, entry);
       }
+      const hint = document.getElementById(t[1]);
+      if (hint) hint.textContent = hintText;
+      if (contextType === 'market' && typeof renderMarketPortfolio === 'function') renderMarketPortfolio();
     }
 
     function renderProductDropdown(list, boxId, contextType) {
@@ -2940,10 +3096,10 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
     // =========================================================
     let priceLookupReqId = 0;
 
-    function setQuickSearch(cust, prod) {
+    function setQuickSearch(cust, prod, custId) {
       const custInput = document.getElementById('searchCustCode');
       custInput.value = cust;
-      delete custInput.dataset.resolvedCode;
+      setResolvedCustomer(custInput, custId ? state.customersById.get(String(custId)) : null);
       document.getElementById('selectedPriceCustomerHint').textContent = '';
       document.getElementById('searchProdCode').value = prod;
       document.getElementById('selectedPriceProductHint').textContent = '';
@@ -2953,7 +3109,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
     function clearPriceSearch() {
       const custInput = document.getElementById('searchCustCode');
       custInput.value = '';
-      delete custInput.dataset.resolvedCode;
+      setResolvedCustomer(custInput, null);
       document.getElementById('selectedPriceCustomerHint').textContent = '';
       document.getElementById('searchProdCode').value = '';
       document.getElementById('selectedPriceProductHint').textContent = '';
@@ -2968,7 +3124,6 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       const custInputEl = document.getElementById('searchCustCode');
       const rawCustInput = normalizeCode(custInputEl.value);
-      const resolvedCustCode = custInputEl.dataset.resolvedCode || '';
       const rawProdInput = normalizeCode(document.getElementById('searchProdCode').value);
 
       const notFound = document.getElementById('priceNotFound');
@@ -2995,19 +3150,18 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       if (state.supabaseClient) {
         try {
-          let targetCustCodes = [];
-          if (resolvedCustCode && (rawCustInput === resolvedCustCode || rawCustInput.includes(state.customersDirectory.get(resolvedCustCode) || ''))) {
-            targetCustCodes = [resolvedCustCode];
-          } else if (/^\d+$/.test(rawCustInput)) {
-            targetCustCodes = [rawCustInput];
-          } else {
-            const { data: cMatch } = await state.supabaseClient
-              .from('customers')
-              .select('customer_code')
-              .ilike('customer_name', `%${rawCustInput}%`)
-              .limit(20);
-            if (cMatch) targetCustCodes = cMatch.map(x => String(x.customer_code));
+          // دۆزینەوەی یەک کڕیاری دیاریکراو (customer_id)
+          const custRes = await resolveCustomerFromInput(custInputEl);
+          if (myReqId !== priceLookupReqId) return;
+          if (custRes.status === 'ambiguous') {
+            resultCard.classList.add('hidden');
+            notFound.classList.remove('hidden');
+            document.getElementById('priceNotFoundTitle').textContent = 'زیاتر لە کڕیارێک دۆزرایەوە';
+            document.getElementById('priceNotFoundDesc').textContent = `(${rawCustInput}) هی زیاتر لە کڕیارێکە. تکایە لە لیستەکەدا کڕیارە ڕاستەکە هەڵبژێرە.`;
+            renderCustomerDropdown(custRes.list, 'priceCustSuggestBox', 'pricing');
+            return;
           }
+          const targetCust = custRes.status === 'ok' ? custRes.cust : null;
 
           let targetProdCodes = [];
           if (/^\d+$/.test(rawProdInput)) {
@@ -3021,12 +3175,13 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
             if (pMatch) targetProdCodes = pMatch.map(x => String(x.product_code));
           }
 
-          if (targetCustCodes.length > 0 && targetProdCodes.length > 0) {
-            const { data, error } = await state.supabaseClient
+          if (targetCust && targetProdCodes.length > 0) {
+            let priceQuery = state.supabaseClient
               .from('sales_data')
               .select(SALES_SELECT)
-              .gt('carton_price', 0)
-              .in('customer_code', targetCustCodes)
+              .gt('carton_price', 0);
+            priceQuery = applyCustomerFilter(priceQuery, targetCust);
+            const { data, error } = await priceQuery
               .in('product_code', targetProdCodes)
               .order('invoice_date', { ascending: false })
               .limit(500);
@@ -3043,6 +3198,12 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         matches = salesDataset
           .filter(r => (normalizeCode(r.customer_code) === rawCustInput || r.customer_name.includes(rawCustInput)) && (normalizeCode(r.product_code) === rawProdInput || r.product_name.includes(rawProdInput)) && r.carton_price > 0)
           .sort((a, b) => new Date(b.invoice_date) - new Date(a.invoice_date));
+      }
+
+      // دڵنیابوون لەوەی هەموو نرخەکان هی یەک کڕیارن
+      if (matches.length > 0) {
+        const firstKey = customerKeyOfRow(matches[0]);
+        matches = matches.filter(r => customerKeyOfRow(r) === firstKey);
       }
 
       if (matches.length === 0) {
@@ -3067,8 +3228,11 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       const prev = distinctPriceRecords.length > 1 ? distinctPriceRecords[1] : null;
       const lowest = matches.reduce((min, cur) => cur.carton_price < min.carton_price ? cur : min, matches[0]);
 
+      state.lastPriceCustomer = { id: first.customer_id, code: first.customer_code, name: first.customer_name };
+      const firstEntry = first.customer_id ? state.customersById.get(first.customer_id) : null;
+      const firstSys = firstEntry && customersWithCode(first.customer_code).length > 1 ? ` (${customerSystemLabel(firstEntry)})` : '';
       document.getElementById('resCustName').textContent = first.customer_name;
-      document.getElementById('resCustCode').textContent = `کۆدی کریار: ${first.customer_code}`;
+      document.getElementById('resCustCode').textContent = `کۆدی کریار: ${first.customer_code}${firstSys}`;
       document.getElementById('resProdName').textContent = first.product_name;
       document.getElementById('resProdCode').textContent = `کۆدی بەرهەم: ${first.product_code}`;
       document.getElementById('resPackInfo').textContent = `پسوڵە: #${first.invoice_no || '-'}`;
@@ -3127,9 +3291,11 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
     }
 
     function openCustomerPortfolioFromPrice() {
-      const custText = document.getElementById('resCustCode').textContent.replace('کۆدی کریار:', '').trim();
+      const last = state.lastPriceCustomer;
       switchView('market_items');
-      document.getElementById('marketSearchInput').value = custText;
+      const inp = document.getElementById('marketSearchInput');
+      inp.value = last ? last.code : document.getElementById('resCustCode').textContent.replace('کۆدی کریار:', '').trim();
+      setResolvedCustomer(inp, last && last.id ? state.customersById.get(last.id) : null);
       renderMarketPortfolio();
     }
 
@@ -3154,7 +3320,8 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
     function selectMarketPortfolio(code, exactName) {
       const input = document.getElementById('marketSearchInput');
       input.value = exactName || code;
-      input.dataset.resolvedCode = code;
+      const entry = customersWithCode(code).find(e => !exactName || e.name === exactName) || null;
+      setResolvedCustomer(input, entry);
       document.getElementById('selectedMarketCustomerHint').textContent = `✓ هەڵبژێردرا: [${code}] ${exactName || ''}`;
       renderMarketPortfolio();
     }
@@ -3166,7 +3333,6 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       const inputEl = document.getElementById('marketSearchInput');
       const query = normalizeCode(inputEl.value);
-      const resolvedCode = inputEl.dataset.resolvedCode || '';
       const container = document.getElementById('marketPortfolioResult');
 
       container.innerHTML = `
@@ -3179,25 +3345,25 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       
     if (state.supabaseClient) {
         try {
-          let targetCustCode = '';
-          if (resolvedCode && (query === resolvedCode || query.includes(state.customersDirectory.get(resolvedCode) || ''))) {
-            targetCustCode = resolvedCode;
-          } else if (query) {
-            if (/^\d+$/.test(query)) {
-              targetCustCode = query;
-            } else {
-              const { data: cFound } = await state.supabaseClient
-                .from('customers')
-                .select('customer_code')
-                .ilike('customer_name', `%${query}%`)
-                .limit(1);
-              if (cFound && cFound.length > 0) targetCustCode = String(cFound[0].customer_code);
+          let targetCust = null;
+          if (query) {
+            const custRes = await resolveCustomerFromInput(inputEl);
+            if (myReq !== marketReqId) return;
+            if (custRes.status === 'ambiguous') {
+              container.innerHTML = `
+                <div class="bg-surface border border-border rounded-[16px] p-6 text-center text-xs font-bold text-ink-500">
+                  (${escapeHtml(query)}) هی زیاتر لە کڕیارێکە. تکایە لە لیستەکەدا کڕیارە ڕاستەکە هەڵبژێرە.
+                </div>
+              `;
+              renderCustomerDropdown(custRes.list, 'marketCustSuggestBox', 'market');
+              return;
             }
+            if (custRes.status === 'ok') targetCust = custRes.cust;
           }
 
-          if (!query || targetCustCode) {
+          if (!query || targetCust) {
             let sbQuery = state.supabaseClient.from('sales_data').select(SALES_SELECT);
-            if (targetCustCode) sbQuery = sbQuery.eq('customer_code', targetCustCode);
+            if (targetCust) sbQuery = applyCustomerFilter(sbQuery, targetCust);
             const { data, error } = await sbQuery.order('invoice_date', { ascending: false }).limit(600);
 
             if (myReq !== marketReqId) return;
@@ -3227,10 +3393,14 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       const custCode = rows[0].customer_code;
       const custName = rows[0].customer_name;
+      const custId = rows[0].customer_id || '';
+      const custKey = customerKeyOfRow(rows[0]);
+      const custEntry = custId ? state.customersById.get(custId) : null;
+      const custSysLabel = custEntry && customersWithCode(custCode).length > 1 ? ` (${customerSystemLabel(custEntry)})` : '';
 
       const productMap = new Map();
       rows
-        .filter(r => r.customer_code === custCode)
+        .filter(r => customerKeyOfRow(r) === custKey)
         .sort((a, b) => new Date(b.invoice_date) - new Date(a.invoice_date))
         .forEach(r => {
           if (!productMap.has(r.product_code)) {
@@ -3255,7 +3425,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
           <div class="flex items-center justify-between flex-wrap gap-2 border-b border-border pb-3">
             <div>
               <span class="text-[11px] font-bold text-ink-500">مارکێتی هەڵبژێردراو:</span>
-              <h4 class="text-base font-extrabold text-ink-900">${custName} — <span class="font-mono text-primary">کۆد: ${custCode}</span></h4>
+              <h4 class="text-base font-extrabold text-ink-900">${escapeHtml(custName)} — <span class="font-mono text-primary">کۆد: ${escapeHtml(custCode)}${escapeHtml(custSysLabel)}</span></h4>
             </div>
             <span class="ui-chip ui-chip-active">${products.length} کاڵای داخڵکراو</span>
           </div>
@@ -3267,7 +3437,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             ${products.map(p => `
-              <div onclick="drillDownMarketProduct('${custCode}', '${p.product_code}')" 
+              <div onclick="drillDownMarketProduct('${custCode}', '${p.product_code}', '${custId}')" 
                 class="bg-surface-bright border border-border hover:border-primary rounded-[12px] p-4 cursor-pointer transition shadow-level-1 flex flex-col justify-between group">
                 <div>
                   <div class="flex items-center justify-between mb-1.5">
@@ -3293,9 +3463,9 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       `;
     }
 
-    function drillDownMarketProduct(custCode, prodCode) {
+    function drillDownMarketProduct(custCode, prodCode, custId) {
       switchView('pricing');
-      setQuickSearch(custCode, prodCode);
+      setQuickSearch(custCode, prodCode, custId);
     }
 
     // =========================================================
@@ -4465,7 +4635,18 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         return;
       }
 
-      custSpan.textContent = `${rows[0].customer_code} | ${rows[0].customer_name} (${rows[0].invoice_date})`;
+      // ئەگەر هەمان ژمارەی پسوڵە لە دوو سیستەمدا هەبێت، هەموو کڕیارەکان پیشان دەدرێن
+      const receiptCustomers = [];
+      const seenReceiptCust = new Set();
+      rows.forEach(r => {
+        const k = customerKeyOfRow(r);
+        if (seenReceiptCust.has(k)) return;
+        seenReceiptCust.add(k);
+        const e = r.customer_id ? state.customersById.get(r.customer_id) : null;
+        const sys = e && customersWithCode(r.customer_code).length > 1 ? ` (${customerSystemLabel(e)})` : '';
+        receiptCustomers.push(`${r.customer_code} | ${r.customer_name}${sys} (${r.invoice_date})`);
+      });
+      custSpan.textContent = receiptCustomers.join('  +  ');
       itemsDiv.innerHTML = rows.map(r => `
         <div class="p-2 rounded bg-surface border border-border flex items-center justify-between">
           <div>
@@ -4772,7 +4953,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       document.getElementById('serviceEditId').value = '';
       const custInp = document.getElementById('serviceCustInput');
       custInp.value = '';
-      delete custInp.dataset.resolvedCode;
+      setResolvedCustomer(custInp, null);
       document.getElementById('serviceCustHint').textContent = '';
       document.getElementById('serviceValueAmount').value = '';
       document.getElementById('serviceDate').value = new Date().toISOString().split('T')[0];
@@ -4810,6 +4991,20 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         return;
       }
 
+      // دیاریکردنی کڕیاری ڕاست کاتێک کۆدەکە هی زیاتر لە کڕیارێکە
+      let custEntry = custInp.dataset.resolvedId ? state.customersById.get(custInp.dataset.resolvedId) : null;
+      if (custEntry && custEntry.code !== customer_code) custEntry = null;
+      if (!custEntry) {
+        const sameCode = customersWithCode(customer_code);
+        if (sameCode.length > 1) {
+          alertModal('کڕیار دیار نییە', `کۆدی ${customer_code} هی زیاتر لە کڕیارێکە. تکایە لە لیستەکەدا کڕیارە ڕاستەکە هەڵبژێرە.`);
+          renderCustomerDropdown(sameCode, 'serviceCustSuggestBox', 'service');
+          return;
+        }
+        custEntry = sameCode[0] || null;
+      }
+      const source_system = custEntry && custEntry.system ? custEntry.system : null;
+
       const payload = {
         id: editId ? Number(editId) : Date.now(),
         customer_code,
@@ -4822,10 +5017,21 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         created_by: state.currentUser ? state.currentUser.full_name : 'ئەدمین'
       };
 
+      if (source_system) payload.source_system = source_system;
+
       if (state.supabaseClient) {
-        const { error } = await state.supabaseClient
+        let { error } = await state.supabaseClient
           .from('market_services')
           .upsert([payload], { onConflict: 'id' });
+
+        // ئەگەر ستوونی source_system هێشتا لە market_services زیاد نەکرابێت
+        if (error && payload.source_system && String(error.message || '').includes('source_system')) {
+          console.warn('market_services.source_system نییە؛ بەبێ ئەو پاشەکەوت دەکرێت.');
+          delete payload.source_system;
+          ({ error } = await state.supabaseClient
+            .from('market_services')
+            .upsert([payload], { onConflict: 'id' }));
+        }
 
         if (error) {
           alertModal('هەڵە لە پاشەکەوتکردن لە Supabase', `خزمەتگوزارییەکە تۆمار نەکرا:\n${error.message}`);
@@ -4842,7 +5048,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       resetServiceForm();
       const info = getServiceTypeInfo(type_code);
-      const custName = state.customersDirectory.get(customer_code) || `کۆدی ${customer_code}`;
+      const custName = customerNameFor(customer_code, source_system) || `کۆدی ${customer_code}`;
       triggerToast('خزمەتگوزاری تۆمار کرا ✓', `${custName} — ${info.type_name}: ${value_amount.toLocaleString()} ${info.unit}`);
     }
 
@@ -4855,8 +5061,10 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
       const custInp = document.getElementById('serviceCustInput');
       const cCode = normalizeCode(srv.customer_code);
       custInp.value = cCode;
-      custInp.dataset.resolvedCode = cCode;
-      const cName = state.customersDirectory.get(cCode) || '';
+      const srvEntry = customersWithCode(cCode).find(e => e.system === srv.source_system) || customersWithCode(cCode)[0] || null;
+      setResolvedCustomer(custInp, srvEntry);
+      if (!srvEntry) custInp.dataset.resolvedCode = cCode;
+      const cName = customerNameFor(cCode, srv.source_system);
       document.getElementById('serviceCustHint').textContent = cName ? `✓ [${cCode}] ${cName}` : '';
 
       document.getElementById('serviceTypeSelect').value = srv.type_code;
@@ -4928,7 +5136,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
         if (!q) return true;
         const cCode = normalizeCode(s.customer_code);
-        const cName = (state.customersDirectory.get(cCode) || '').toLowerCase();
+        const cName = (customerNameFor(cCode, s.source_system) || '').toLowerCase();
         const tInfo = getServiceTypeInfo(s.type_code);
         const notes = String(s.notes || '').toLowerCase();
         return cCode.includes(q) || cName.includes(q) || tInfo.type_name.toLowerCase().includes(q) || notes.includes(q);
@@ -4968,7 +5176,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
 
       feed.innerHTML = filtered.map(s => {
         const cCode = normalizeCode(s.customer_code);
-        const cName = state.customersDirectory.get(cCode) || `کڕیاری #${cCode}`;
+        const cName = customerNameFor(cCode, s.source_system) || `کڕیاری #${cCode}`;
         const tInfo = s.service_types || getServiceTypeInfo(s.type_code);
         const isActive = s.is_active !== false;
         const valFormatted = Number(s.value_amount || 0).toLocaleString();
@@ -5043,7 +5251,7 @@ CREATE POLICY "Allow all price_announcements" ON public.price_announcements FOR 
         return {
           'ژمارە': idx + 1,
           'کۆدی مارکێت': cCode,
-          'ناوی مارکێت': state.customersDirectory.get(cCode) || '',
+          'ناوی مارکێت': customerNameFor(cCode, s.source_system) || '',
           'کۆدی خزمەتگوزاری': s.type_code,
           'جۆری خزمەتگوزاری': tInfo.type_name,
           'بڕ / نرخ': Number(s.value_amount || 0),
